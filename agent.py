@@ -6,7 +6,7 @@ import os
 import json
 import multiprocessing
 torch.set_num_threads(multiprocessing.cpu_count())
-from game import FireExitAI, Point, BLOCK_SIZE, FIRE_DEATH_THRESHOLD
+from game import FireExitAI, Point, BLOCK_SIZE, FIRE_DEATH_THRESHOLD, SMOKE_DEATH_THRESHOLD
 from model import DuelingQNet, QTrainer
 
 MAX_MEMORY = 500_000
@@ -104,16 +104,16 @@ class PrioritizedReplayBuffer:
 
 class Agent:
     def __init__(self):
-        self.TRAIN_UPDATES_PER_STEP = 2  
+        self.TRAIN_UPDATES_PER_STEP = 4
         self.n_games = 0
         self.epsilon = EPSILON_START
         self.epsilon_min = EPSILON_MIN
         self.epsilon_decay = EPSILON_DECAY
         self.gamma = GAMMA
 
-        # Model – now vec_size=61 (added 5 second‑door features)
-        self.model = DuelingQNet(grid_channels=1, grid_size=7, vec_size=61, hidden_size=64, output_size=4)
-        self.target_model = DuelingQNet(grid_channels=1, grid_size=7, vec_size=61, hidden_size=64, output_size=4)
+        # Model – now vec_size=63 (added 5 second‑door features)
+        self.model = DuelingQNet(grid_channels=1, grid_size=7, vec_size=63, hidden_size=64, output_size=4)
+        self.target_model = DuelingQNet(grid_channels=1, grid_size=7, vec_size=63, hidden_size=64, output_size=4)
         self.target_model.load_state_dict(self.model.state_dict())
         self.trainer = QTrainer(self.model, lr=LR, gamma=GAMMA, target_model=self.target_model)
 
@@ -157,6 +157,8 @@ class Agent:
                 if pt in game.fire_cells:
                     local_grid.append(2.0)
                     fire_in_grid = True
+                elif pt in game.smoke_cells:
+                    local_grid.append(game.smoke_cells[pt] / 3.0)
                 elif pt in game.exits:
                     local_grid.append(-1.0)
                 elif game._is_wall_or_boundary(pt):
@@ -171,6 +173,8 @@ class Agent:
         max_possible = (game.w + game.h) / BLOCK_SIZE
         norm_dist = 1.0 if raw_dist == float('inf') else min(raw_dist, max_possible) / max_possible
         norm_exposure = min(game.fire_exposure[person_index] / FIRE_DEATH_THRESHOLD, 1.0)
+        norm_smoke_exposure = min(game.smoke_exposure[person_index] / SMOKE_DEATH_THRESHOLD, 1.0)
+        current_smoke_layer = game.smoke_cells.get(head, 0) / 3.0
 
         in_room_flag = 1.0 if game.in_room(head) else 0.0
         door1, door1_dist, door2, door2_dist = game.get_nearest_unblocked_door(head)
@@ -209,9 +213,10 @@ class Agent:
             in_room_flag,
             d1_left, d1_right, d1_up, d1_down, norm_d1_dist,
             d2_left, d2_right, d2_up, d2_down, norm_d2_dist,
+            norm_smoke_exposure, current_smoke_layer,
         ] + local_grid
 
-        assert len(state) == 110, f"State size mismatch: {len(state)}"
+        assert len(state) == 112, f"State size mismatch: {len(state)}"
         grid_flat = state[-49:]   # last 49 are local_grid
         grid_2d = np.array(grid_flat).reshape(7, 7).astype(np.float32)
         grid_2d = np.expand_dims(grid_2d, axis=0)

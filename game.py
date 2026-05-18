@@ -34,6 +34,17 @@ HEAT_RADIUS  = 4
 BASE_TIMEOUT = 500
 MAX_TIMEOUT  = 600
 
+# Smoke parameters
+SMOKE_SPREAD_INTERVAL = 2
+SMOKE_DEATH_THRESHOLD = 15
+
+# Layer properties: (spread_chance, spread_interval, damage_per_step)
+SMOKE_LAYERS = {
+    1: {'chance': 0.7, 'interval': 2,  'damage': -1.0},  # thin, spreads fast
+    2: {'chance': 0.4, 'interval': 5,  'damage': -3.0},  # medium, delayed
+    3: {'chance': 0.2, 'interval': 10, 'damage': -8.0},  # dense, slow but lethal
+}
+
 AGENT_COLORS = [
     (0,   0,   255),
     (255, 0,   0  ),
@@ -390,6 +401,8 @@ class FireExitAI:
         self.last_actions     = [[0, 0, 0, 0] for _ in range(len(self.spawns))]
         self.recent_positions = [deque(maxlen=6) for _ in range(len(self.spawns))]
         self.fire_exposure    = [0] * len(self.spawns)
+        self.smoke_cells = {} # Point -> layer (1, 2, or 3)
+        self.smoke_exposure = [0] * len(self.spawns)
 
         self.score           = 0
         self.frame_iteration = 0
@@ -419,6 +432,45 @@ class FireExitAI:
             self.fire_cells |= new_fire
             return True
         return False
+    
+    def _spread_smoke(self):
+        new_smoke = dict(self.smoke_cells)
+
+        for cell, layer in self.smoke_cells.items():
+            if layer < 3 and self.frame_iteration % SMOKE_LAYERS[layer + 1]['interval'] == 0:
+                new_smoke[cell] = layer + 1
+
+            props = SMOKE_LAYERS[layer]
+            if self.frame_iteration % props['interval'] == 0:
+                for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                    neighbor = Point(cell.x + dc * BLOCK_SIZE,
+                                     cell.y + dr * BLOCK_SIZE)
+                    if self._is_wall_or_boundary(neighbor):
+                        continue
+                    if neighbor in self.fire_cells:
+                        continue
+                    if random.random() < props['chance']:
+                        existing = new_smoke.get(neighbor, 0)
+                        if existing < layer:
+                            new_smoke[neighbor] = layer
+
+        # fire cells seed layer 1 smoke to neighbors
+        if self.frame_iteration % SMOKE_LAYERS[1]['interval'] == 0:
+            for cell in self.fire_cells:
+                for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1),
+                               (-1, -1), (-1, 1), (1, -1), (1, 1)]:
+                    neighbor = Point(cell.x + dc * BLOCK_SIZE,
+                                     cell.y + dr * BLOCK_SIZE)
+                    if self._is_wall_or_boundary(neighbor):
+                        continue
+                    if neighbor in self.fire_cells:
+                        continue
+                    if random.random() < SMOKE_LAYERS[1]['chance']:
+                        existing = new_smoke.get(neighbor, 0)
+                        if existing < 1:
+                            new_smoke[neighbor] = 1
+        
+        self.smoke_cells = new_smoke
 
     # ------------------------------------------------------------------
     # PLAY STEP
@@ -463,6 +515,7 @@ class FireExitAI:
             if self.frame_iteration % FIRE_SPREAD_INTERVAL == 0:
                 if self._spread_fire():
                     self._recompute_dynamic_bfs()
+            self._spread_smoke()
 
             for i in range(len(self.persons)):
                 if self.escaped[i] or self.dead[i]:
@@ -490,6 +543,20 @@ class FireExitAI:
                     continue
                 else:
                     self.fire_exposure[i] = max(0, self.fire_exposure[i] - 1)
+
+                # ---------- SMOKE DAMAGE ----------
+                if current_pos in self.smoke_cells:
+                    layer = self.smoke_cells[current_pos]
+                    damage = SMOKE_LAYERS[layer]['damage']
+                    self.smoke_exposure[i] += layer
+                    total_rewards[i] += damage
+                    if self.smoke_exposure[i] >= SMOKE_DEATH_THRESHOLD:
+                        self.dead[i] = True
+                        total_rewards[i] += -50
+                        continue
+                
+                else:
+                    self.smoke_exposure[i] = max(0, self.smoke_exposure[i] - 1)
 
                 # ---------- HEAT PENALTY ----------
                 heat = self._heat_penalty(current_pos)
@@ -522,17 +589,17 @@ class FireExitAI:
                                 reward = -1.0
                             if current_pos in self._door_cells:
                                 # make door cells more attractive to encourage leaving rooms
-                                reward += 3.0
+                                reward += 6.0
                         else:
                             safest   = self.get_safest_exit(old_pos)
                             old_dist = self._exit_distances.get(safest, {}).get(old_pos, float('inf'))
                             new_dist = self._exit_distances.get(safest, {}).get(current_pos, float('inf'))
                             if new_dist < old_dist:
-                                reward = 1.0
+                                reward = 2.0
                             elif new_dist == old_dist:
-                                reward = -1.5
+                                reward = -2.0
                             else:
-                                reward = -1.0
+                                reward = -1.5
                     else:
                         safest   = self.get_safest_exit(old_pos)
                         old_dist = self._exit_distances.get(safest, {}).get(old_pos, float('inf'))
@@ -552,7 +619,7 @@ class FireExitAI:
 
                 # Stagnation penalty – increased to stop dithering
                 if len(recent) >= 2 and recent.count(current_pos) >= 2:
-                    reward -= 3.0
+                    reward -= 10.0
 
                 total_rewards[i] += reward
 
@@ -602,6 +669,14 @@ class FireExitAI:
             pygame.draw.rect(self.display, WHITE, pygame.Rect(w.x, w.y, BLOCK_SIZE, BLOCK_SIZE))
         for d in self._door_cells:
             pygame.draw.rect(self.display, (0, 100, 255), pygame.Rect(d.x, d.y, BLOCK_SIZE, BLOCK_SIZE))
+        SMOKE_COLORS = {
+            1: (180, 180, 180),
+            2: (120, 120, 120),
+            3: (60, 60, 60),
+        }
+        for cell, layer in self.smoke_cells.items():
+            pygame.draw.rect(self.display, SMOKE_COLORS[layer],
+                             pygame.Rect(cell.x, cell.y, BLOCK_SIZE, BLOCK_SIZE))
         for cell in self.fire_cells:
             pygame.draw.rect(self.display, ORANGE, pygame.Rect(cell.x, cell.y, BLOCK_SIZE, BLOCK_SIZE))
         for i, person in enumerate(self.persons):
